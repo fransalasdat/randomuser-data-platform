@@ -1,0 +1,36 @@
+# Credenciales y configuración local
+.env
+.env.*
+!.env.example
+!.env-example
+*.pem
+*.key
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Datos y artefactos locales
+data/
+logs/
+*.log
+.ipynb_checkpoints/
+
+# Editor y sistema
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Power BI: configuración y caché locales
+**/.pbi/localSettings.json
+**/.pbi/cache.abf
+**/.pbi/unappliedChanges.json
+*.pbix
