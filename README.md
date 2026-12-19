@@ -4,7 +4,7 @@ Proyecto integrador de Data Engineering para construir y comprender una platafor
 
 ## Estado actual
 
-Implementados el extractor Python, la configuracion Docker de Kafka/Kafka UI y el productor que conecta la API con Kafka. Los documentos se conservan sin aplanar. MongoDB y las etapas posteriores estan pendientes.
+Implementados el extractor, el productor Kafka, el consumidor hacia MongoDB y los Compose de Kafka/Kafka UI y MongoDB/Mongo Express. Los documentos se conservan sin aplanar. Airflow, el data lake y las etapas posteriores estan pendientes.
 
 ## Ejecutar el extractor
 
@@ -146,6 +146,99 @@ docker compose -f docker-compose.ingestion.yml down
 Un unico broker con replicacion 1 permite aprender persistencia y consumo, pero no tiene redundancia ante la perdida de ese almacenamiento. Los heaps Java estan limitados a 512 MiB para Kafka y 256 MiB para la UI; el consumo total de los contenedores sera mayor.
 
 Referencias de configuracion: [ejemplo oficial de Kafka](https://github.com/apache/kafka/blob/4.1.2/docker/examples/docker-compose-files/single-node/plaintext/docker-compose.yml) y [documentacion de Kafbat UI](https://ui.docs.kafbat.io/configuration/configuration-file).
+
+## MongoDB y Mongo Express
+
+`docker-compose.storage.yml` agrega MongoDB y su interfaz web. Ambos manifiestos usan el mismo nombre de proyecto y la misma red `data_network`, por lo que los servicios se encuentran por sus nombres DNS. No hace falta crear otra red ni reiniciar Kafka.
+
+### Configuracion
+
+Las credenciales locales estan en `.env`, excluido de Git. `.env.example` documenta los nombres y deja las contrasenas vacias para que cada persona use sus propios valores. Para una instalacion nueva, completar esos campos antes de levantar almacenamiento. Se pueden generar claves desde PowerShell con `[guid]::NewGuid().ToString('N')` (ejecutar una vez por clave).
+
+| Variable | Ejemplo | Uso |
+| --- | --- | --- |
+| `MONGO_IMAGE` | `mongo:8.0.30-noble` | Version de la imagen de MongoDB. |
+| `MONGO_EXPRESS_IMAGE` | `mongo-express:1.0.2-20` | Version de la interfaz web. |
+| `MONGO_HOST_PORT` | `27018` | Puerto local de MongoDB; el interno sigue siendo `27017`. |
+| `MONGO_EXPRESS_PORT` | `8082` | Puerto local de la interfaz; el interno es `8081`. |
+| `MONGO_ROOT_USERNAME` | `mongo_admin` | Usuario administrador de MongoDB, autenticado contra `admin`. |
+| `MONGO_ROOT_PASSWORD` | Completar en `.env` | Clave del administrador. La URI interpolada requiere caracteres URL-safe; una clave hexadecimal cumple ese requisito. |
+| `MONGO_EXPRESS_USERNAME` | `admin` | Usuario del login web de Mongo Express. |
+| `MONGO_EXPRESS_PASSWORD` | Completar en `.env` | Clave del login web, independiente de la de MongoDB. |
+| `MONGO_EXPRESS_COOKIE_SECRET` | Completar en `.env` | Secreto de firma de cookies de la interfaz. |
+| `MONGO_EXPRESS_SESSION_SECRET` | Completar en `.env` | Secreto de firma de sesiones de la interfaz. |
+| `MONGO_DB` | `randomuser` | Base de destino prevista para el consumidor. |
+| `MONGO_COLLECTION` | `raw_users` | Coleccion de destino prevista para el consumidor. |
+
+Esta configuracion usa el administrador para explorar el laboratorio y para el consumidor inicial. Un usuario de aplicacion con permisos limitados queda como mejora posterior. Estas variables no crean por si solas una base ni una coleccion; MongoDB las crea al escribir el primer documento.
+
+### Validar y levantar
+
+Usar ambos archivos en los comandos para que Compose conozca los servicios del mismo proyecto:
+
+```cmd
+docker compose -f docker-compose.ingestion.yml -f docker-compose.storage.yml config --quiet
+docker compose -f docker-compose.ingestion.yml -f docker-compose.storage.yml up -d mongodb mongo-express
+docker compose -f docker-compose.ingestion.yml -f docker-compose.storage.yml ps
+```
+
+El segundo comando levanta los dos servicios nuevos. Mongo Express espera hasta que MongoDB pase la comprobacion de autenticacion y salud. Abrir [Mongo Express](http://localhost:8082) e iniciar sesion con **MONGO_EXPRESS_USERNAME** y **MONGO_EXPRESS_PASSWORD** de `.env`; no usar la clave de MongoDB en ese login.
+
+Al principio se veran las bases internas disponibles; `randomuser.raw_users` aparece al ejecutar el consumidor e insertar los primeros documentos. Los usuarios publicados en Kafka solo se copian mientras el consumidor esta ejecutandose.
+
+| Origen de la conexion | Direccion de MongoDB |
+| --- | --- |
+| Python en Windows | `localhost:27018` |
+| Mongo Express y contenedores de la misma red | `mongodb:27017` |
+
+En ambos casos la autenticacion del administrador usa `authSource=admin`. Los puertos publicados solo aceptan conexiones locales en `127.0.0.1`.
+
+### Consumir Kafka hacia MongoDB
+
+`src/randomuser_data_platform/consumer.py` lee mensajes del topic `KAFKA_TOPIC`, guarda cada evento y confirma su offset individual de forma sincrona. Se ejecuta en Windows, con `MONGO_HOST=localhost` y el puerto `MONGO_HOST_PORT` de `.env`. Para este laboratorio utiliza las credenciales administrativas existentes, sin imprimirlas. `KAFKA_CONSUMER_GROUP` identifica al grupo persistente (por defecto `randomuser-mongo-v1`).
+
+```cmd
+uv sync --locked
+uv run --env-file .env python -m randomuser_data_platform.consumer --max-messages 3
+```
+
+El grupo nuevo comienza en el mensaje mas antiguo disponible (`earliest`). Un grupo que ya confirmo offsets continua desde su posicion; `earliest` no reinicia un grupo existente. El comando sale al alcanzar `--max-messages` o tras 10 segundos sin mensajes. El resumen distingue `processed`, `inserted` y `already_present`.
+
+Para esperar mensajes continuamente, hasta `Ctrl+C`:
+
+```cmd
+uv run --env-file .env python -m randomuser_data_platform.consumer --idle-timeout 0
+```
+
+El consumidor crea `randomuser.raw_users` e indices sobre `metadata.ingested_at` y `metadata.batch_id`. Cada documento incluye `_id` (header `event_id`), `payload` intacto y `metadata`: lote, origen, metadatos `info`, fechas UTC, conteo de campos de primer nivel, topic, particion, offset y key. `field_count` cuenta campos principales del usuario; no cuenta recursivamente objetos anidados. La auditoria completa de evolucion de esquemas queda para una etapa posterior.
+
+La escritura usa `$setOnInsert` y `upsert=True`, con confirmacion y journal (`w=1, j=true`). El indice unico `_id` impide duplicar una reentrega y conserva la fecha original de ingesta. Solo despues de una escritura reconocida se confirma `offset+1` de ese mensaje en Kafka. Si falla MongoDB, un header obligatorio o el commit, se detiene el proceso: no se salta el evento para confirmar mensajes posteriores. Kafka tiene desactivadas tanto la confirmacion como el almacenamiento automaticos de offsets.
+
+No hay una transaccion distribuida entre MongoDB y Kafka: una caida despues de escribir y antes de confirmar provoca una relectura, que la escritura idempotente absorbe. Esto no evita nuevas muestras distintas publicadas en nuevas ejecuciones del productor.
+
+Para probar la relectura de los primeros tres eventos, usar un **grupo nuevo**:
+
+```cmd
+uv run --env-file .env python -m randomuser_data_platform.consumer --group-id prueba-relectura-1 --max-messages 3
+```
+
+Si esos eventos ya estaban guardados, el resumen mostrara `inserted: 0` y `already_present: 3`. Cada prueba desde el principio requiere un nombre de grupo nuevo; repetir el mismo grupo continua desde su offset. No cambiar el grupo habitual ni borrar documentos para probarlo.
+
+En [Mongo Express](http://localhost:8082), abrir **randomuser → raw_users** para explorar los documentos. El consumidor no necesita consultar otra vez la API ni ejecutar el productor si ya hay mensajes retenidos en Kafka.
+
+### Logs, persistencia y detencion
+
+```cmd
+docker compose -f docker-compose.ingestion.yml -f docker-compose.storage.yml logs --tail 100 mongodb mongo-express
+docker compose -f docker-compose.ingestion.yml -f docker-compose.storage.yml stop mongodb mongo-express
+docker volume inspect randomuser-data-platform_mongodb-data
+```
+
+`mongodb-data` guarda los documentos en `/data/db`; `mongodb-config` conserva `/data/configdb`. Estos volumenes sobreviven a la detencion y a `down` sin `-v`. Cambiar el nombre de proyecto cambia los nombres de los volumenes utilizados.
+
+Las variables `MONGO_INITDB_ROOT_*` se aplican solo al inicializar datos vacios: cambiar la clave en `.env` no modifica la clave de un administrador ya creado. No borrar volumenes para resolver un problema de autenticacion sin revisar primero si contienen datos.
+
+Referencias: [imagen oficial de MongoDB](https://hub.docker.com/_/mongo) y [configuracion de Mongo Express](https://github.com/mongo-express/mongo-express-docker#configuration).
 
 ## Arquitectura prevista
 

@@ -1,0 +1,60 @@
+name: ${COMPOSE_PROJECT_NAME:-randomuser-data-platform}
+
+services:
+  mongodb:
+    image: ${MONGO_IMAGE:-mongo:8.0.30-noble}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MONGO_HOST_PORT:-27018}:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:?Definir MONGO_ROOT_USERNAME en .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Definir MONGO_ROOT_PASSWORD en .env}
+    volumes:
+      - mongodb-data:/data/db
+      - mongodb-config:/data/configdb
+    healthcheck:
+      # Se autentica leyendo variables del contenedor, sin poner la clave en argumentos.
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - >-
+          const admin = new Mongo('mongodb://127.0.0.1:27017').getDB('admin');
+          if (!admin.auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD)) quit(1);
+          quit(admin.runCommand({ping: 1}).ok === 1 ? 0 : 1);
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+    networks:
+      - data_network
+
+  mongo-express:
+    image: ${MONGO_EXPRESS_IMAGE:-mongo-express:1.0.2-20}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MONGO_EXPRESS_PORT:-8082}:8081"
+    environment:
+      # Las credenciales generadas usan caracteres seguros para esta URI.
+      ME_CONFIG_MONGODB_URL: "mongodb://${MONGO_ROOT_USERNAME:?Definir MONGO_ROOT_USERNAME}:${MONGO_ROOT_PASSWORD:?Definir MONGO_ROOT_PASSWORD}@mongodb:27017/?authSource=admin"
+      ME_CONFIG_MONGODB_ENABLE_ADMIN: "true"
+      ME_CONFIG_BASICAUTH: "true"
+      ME_CONFIG_BASICAUTH_USERNAME: ${MONGO_EXPRESS_USERNAME:?Definir MONGO_EXPRESS_USERNAME en .env}
+      ME_CONFIG_BASICAUTH_PASSWORD: ${MONGO_EXPRESS_PASSWORD:?Definir MONGO_EXPRESS_PASSWORD en .env}
+      ME_CONFIG_SITE_COOKIESECRET: ${MONGO_EXPRESS_COOKIE_SECRET:?Definir MONGO_EXPRESS_COOKIE_SECRET en .env}
+      ME_CONFIG_SITE_SESSIONSECRET: ${MONGO_EXPRESS_SESSION_SECRET:?Definir MONGO_EXPRESS_SESSION_SECRET en .env}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - data_network
+
+volumes:
+  mongodb-data:
+  mongodb-config:
+
+# Al combinar ambos Compose se reutiliza la red del mismo proyecto.
+networks:
+  data_network:
+    driver: bridge
