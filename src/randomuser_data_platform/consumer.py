@@ -6,13 +6,17 @@ import json
 import logging
 import math
 import os
+import signal
 import sys
+from threading import Event
 import time
 
 from confluent_kafka import Consumer, KafkaException
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 from pymongo.write_concern import WriteConcern
+
+from randomuser_data_platform.schema_audit import inspect_schema
 
 LOGGER = logging.getLogger(__name__)
 
@@ -49,6 +53,7 @@ def build_document(message) -> dict:
             "extracted_at": extracted_at.astimezone(timezone.utc),
             "ingested_at": datetime.now(timezone.utc),
             "field_count": len(payload),
+            "schema": inspect_schema(payload),
             "topic": message.topic(),
             "partition": message.partition(),
             "offset": message.offset(),
@@ -85,12 +90,13 @@ def process_message(message, collection, consumer) -> bool:
     return inserted
 
 
-def consume_users(*, max_messages: int | None = None, idle_timeout: float = 10, group_id: str | None = None) -> dict:
+def consume_users(*, max_messages: int | None = None, idle_timeout: float = 10, group_id: str | None = None, stop_event: Event | None = None) -> dict:
     """Leer desde el offset del grupo; un grupo nuevo comienza por earliest."""
     if max_messages is not None and max_messages < 1:
         raise ValueError("--max-messages debe ser mayor que cero.")
     if not math.isfinite(idle_timeout) or idle_timeout < 0:
         raise ValueError("--idle-timeout debe ser finito y no negativo.")
+    stop_event = stop_event if stop_event is not None else Event()
     topic = os.getenv("KAFKA_TOPIC", "randomusers").strip()
     group_id = group_id or os.getenv("KAFKA_CONSUMER_GROUP", "randomuser-mongo-v1")
     db_name = os.getenv("MONGO_DB", "randomuser")
@@ -105,7 +111,7 @@ def consume_users(*, max_messages: int | None = None, idle_timeout: float = 10, 
     # Credenciales como argumentos: no se construye ni imprime una URI con secretos.
     client = MongoClient(
         host=os.getenv("MONGO_HOST", "localhost"),
-        port=int(os.getenv("MONGO_HOST_PORT", "27018")),
+        port=int(os.getenv("MONGO_PORT", os.getenv("MONGO_HOST_PORT", "27018"))),
         username=username,
         password=password,
         authSource="admin",
@@ -124,6 +130,7 @@ def consume_users(*, max_messages: int | None = None, idle_timeout: float = 10, 
         )
         collection.create_index("metadata.ingested_at")
         collection.create_index("metadata.batch_id")
+        collection.create_index("metadata.schema.hash")
         consumer = Consumer({
             "bootstrap.servers": os.getenv("KAFKA_BOOTSTRAP_SERVERS", f"localhost:{os.getenv('KAFKA_HOST_PORT', '19092')}"),
             "broker.address.family": "v4",
@@ -137,7 +144,7 @@ def consume_users(*, max_messages: int | None = None, idle_timeout: float = 10, 
         LOGGER.info("Leyendo %s como grupo %s hacia %s.%s", topic, group_id, db_name, collection_name)
         last_message_at = time.monotonic()
         try:
-            while max_messages is None or summary["processed"] < max_messages:
+            while not stop_event.is_set() and (max_messages is None or summary["processed"] < max_messages):
                 message = consumer.poll(1.0)
                 if message is None:
                     if idle_timeout and time.monotonic() - last_message_at >= idle_timeout:
@@ -168,8 +175,12 @@ def main() -> int:
     parser.add_argument("--group-id", help="Grupo alternativo para probar relecturas sin modificar el grupo habitual.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s - %(message)s")
+    stop_event = Event()
+    # Finalizar el mensaje actual y cerrar conexiones al recibir docker stop.
+    for stop_signal in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(stop_signal, lambda *_: stop_event.set())
     try:
-        summary = consume_users(max_messages=args.max_messages, idle_timeout=args.idle_timeout, group_id=args.group_id)
+        summary = consume_users(max_messages=args.max_messages, idle_timeout=args.idle_timeout, group_id=args.group_id, stop_event=stop_event)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 130 if summary.get("interrupted") else 0
     except (KafkaException, PyMongoError, ValueError, RuntimeError, OSError) as error:

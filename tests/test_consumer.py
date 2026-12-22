@@ -3,12 +3,13 @@
 from copy import deepcopy
 import json
 from types import SimpleNamespace
+from threading import Event
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from pymongo.errors import AutoReconnect
 
-from randomuser_data_platform.consumer import build_document, process_message
+from randomuser_data_platform.consumer import build_document, process_message, consume_users
 
 
 class ConsumerTests(unittest.TestCase):
@@ -48,6 +49,9 @@ class ConsumerTests(unittest.TestCase):
         self.assertEqual(document["metadata"]["field_count"], 3)
         self.assertEqual(document["metadata"]["source_info"], {"seed": "prueba"})
         self.assertIsNotNone(document["metadata"]["ingested_at"].tzinfo)
+        schema = document["metadata"]["schema"]
+        self.assertEqual(schema["field_count"], 3)
+        self.assertIn({"path": '$["name"]["first"]', "types": ["string"]}, schema["fields"])
 
     def test_mongo_is_written_before_offset_commit(self):
         def commit(**kwargs):
@@ -91,6 +95,20 @@ class ConsumerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             process_message(self.message, self.collection, self.consumer)
         self.consumer.commit.assert_not_called()
+
+    @patch.dict("os.environ", {"MONGO_HOST": "mongodb", "MONGO_PORT": "27017", "MONGO_ROOT_USERNAME": "test", "MONGO_ROOT_PASSWORD": "test"})
+    @patch("randomuser_data_platform.consumer.Consumer")
+    @patch("randomuser_data_platform.consumer.MongoClient")
+    def test_internal_mongo_port_and_stop_close_clients(self, mongo, kafka):
+        stop = Event()
+        stop.set()
+        summary = consume_users(idle_timeout=0, stop_event=stop)
+        self.assertEqual(mongo.call_args.kwargs["host"], "mongodb")
+        self.assertEqual(mongo.call_args.kwargs["port"], 27017)
+        self.assertEqual(summary["processed"], 0)
+        kafka.return_value.poll.assert_not_called()
+        kafka.return_value.close.assert_called_once()
+        mongo.return_value.close.assert_called_once()
 
 
 if __name__ == "__main__":

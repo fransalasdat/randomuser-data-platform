@@ -1,0 +1,6 @@
+# Versiones del archivo oficial constraints-3.4.1/constraints-3.12.txt.
+boto3==1.43.117
+pymongo==4.20.2
+psycopg[binary]
+# Parquet: pip tambien aplica las restricciones oficiales de la imagen.
+pyarrow==25.0.1

@@ -3,9 +3,10 @@
 import json
 import unittest
 from types import SimpleNamespace
+from threading import Event
 from unittest.mock import MagicMock, patch
 
-from randomuser_data_platform.producer import publish_users
+from randomuser_data_platform.producer import publish_users, run_producer
 
 
 class ProducerTests(unittest.TestCase):
@@ -70,6 +71,44 @@ class ProducerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "topic"):
             publish_users(self.payload)
         self.client.produce.assert_not_called()
+
+
+class ProducerLoopTests(unittest.TestCase):
+    @patch("randomuser_data_platform.producer.extract_users")
+    @patch("randomuser_data_platform.producer.publish_users")
+    def test_manual_mode_only_extracts_once(self, publish, extract):
+        publish.return_value = {"delivered": 3}
+        summary = run_producer(quantity=3)
+        self.assertEqual(summary, {"batches": 1, "delivered": 3})
+        extract.assert_called_once_with(3)
+
+    @patch("randomuser_data_platform.producer.time.monotonic", side_effect=[0, 7, 30])
+    @patch("randomuser_data_platform.producer.extract_users")
+    @patch("randomuser_data_platform.producer.publish_users")
+    def test_period_is_measured_between_batch_starts(self, publish, extract, clock):
+        publish.return_value = {"delivered": 3}
+        stop = MagicMock()
+        stop.is_set.return_value = False
+        summary = run_producer(quantity=3, interval=30, max_batches=2, stop_event=stop)
+        self.assertEqual(summary["batches"], 2)
+        self.assertEqual(extract.call_count, 2)
+        stop.wait.assert_called_once_with(23)
+
+    @patch("randomuser_data_platform.producer.extract_users")
+    @patch("randomuser_data_platform.producer.publish_users")
+    def test_stop_during_wait_does_not_start_another_batch(self, publish, extract):
+        publish.return_value = {"delivered": 1}
+        stop = Event()
+        with patch.object(stop, "wait", side_effect=lambda seconds: stop.set()):
+            run_producer(quantity=1, interval=30, stop_event=stop)
+        extract.assert_called_once()
+
+    @patch("randomuser_data_platform.producer.extract_users")
+    @patch("randomuser_data_platform.producer.publish_users", side_effect=RuntimeError("entrega fallida"))
+    def test_failure_stops_instead_of_publishing_another_batch(self, publish, extract):
+        with self.assertRaises(RuntimeError):
+            run_producer(interval=30, max_batches=2)
+        extract.assert_called_once()
 
 
 if __name__ == "__main__":

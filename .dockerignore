@@ -1,0 +1,12 @@
+# Lista de archivos permitidos: excluye secretos, datos y el entorno de Windows.
+**
+!Dockerfile
+!Dockerfile.airflow
+!requirements-airflow.txt
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!src/**
+**/__pycache__/
+**/*.py[cod]

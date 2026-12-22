@@ -1,0 +1,152 @@
+name: ${COMPOSE_PROJECT_NAME:-randomuser-data-platform}
+
+x-airflow-common: &airflow-common
+  image: ${AIRFLOW_IMAGE:-randomuser-data-platform/airflow:3.4.1}
+  build:
+    context: .
+    dockerfile: Dockerfile.airflow
+    args:
+      AIRFLOW_BASE_IMAGE: ${AIRFLOW_BASE_IMAGE:-apache/airflow:3.4.1-python3.12}
+  user: "${AIRFLOW_UID:-50000}:0"
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__PARALLELISM: "2"
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "2"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://${POSTGRES_AIRFLOW_USER:?Definir POSTGRES_AIRFLOW_USER}:${POSTGRES_AIRFLOW_PASSWORD:?Definir POSTGRES_AIRFLOW_PASSWORD}@postgres-airflow:5432/${POSTGRES_AIRFLOW_DB:-airflow}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Definir AIRFLOW_FERNET_KEY}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Definir AIRFLOW_JWT_SECRET}
+    AIRFLOW__API_AUTH__JWT_ISSUER: randomuser-data-platform
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_WEB_SECRET:?Definir AIRFLOW_WEB_SECRET}
+    AIRFLOW__API__WORKERS: "1"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    PYTHONPATH: /opt/airflow/src
+    PYTHONDONTWRITEBYTECODE: "1"
+    AIRFLOW_CONN_MONGO_RAW: >-
+      {"conn_type":"generic","host":"mongodb","port":27017,"schema":"${MONGO_DB:-randomuser}","login":"${MONGO_ROOT_USERNAME:?Definir MONGO_ROOT_USERNAME}","password":"${MONGO_ROOT_PASSWORD:?Definir MONGO_ROOT_PASSWORD}","extra":{"authSource":"admin","collection":"${MONGO_COLLECTION:-raw_users}"}}
+    AIRFLOW_CONN_RUSTFS_S3: >-
+      {"conn_type":"generic","login":"${RUSTFS_ACCESS_KEY:?Definir RUSTFS_ACCESS_KEY}","password":"${RUSTFS_SECRET_KEY:?Definir RUSTFS_SECRET_KEY}","extra":{"endpoint_url":"http://rustfs:9000","region_name":"${RUSTFS_REGION:-us-east-1}","bucket":"${RUSTFS_BUCKET:-datalake}"}}
+    # Connection usada con psycopg; no requiere instalar otro provider de Airflow.
+    AIRFLOW_CONN_POSTGRES_ANALYTICS: >-
+      {"conn_type":"generic","host":"postgres-data","port":5432,"schema":"${POSTGRES_DATA_DB:-randomuser_analytics}","login":"${POSTGRES_DATA_USER:?Definir POSTGRES_DATA_USER}","password":"${POSTGRES_DATA_PASSWORD:?Definir POSTGRES_DATA_PASSWORD}"}
+    MONGO_HOST: mongodb
+    MONGO_PORT: "27017"
+    MONGO_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:?Definir MONGO_ROOT_USERNAME}
+    MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Definir MONGO_ROOT_PASSWORD}
+    MONGO_DB: ${MONGO_DB:-randomuser}
+    MONGO_COLLECTION: ${MONGO_COLLECTION:-raw_users}
+    RUSTFS_ENDPOINT_URL: http://rustfs:9000
+    RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?Definir RUSTFS_ACCESS_KEY}
+    RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?Definir RUSTFS_SECRET_KEY}
+    RUSTFS_BUCKET: ${RUSTFS_BUCKET:-datalake}
+    RUSTFS_REGION: ${RUSTFS_REGION:-us-east-1}
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./src:/opt/airflow/src:ro
+    - airflow-logs:/opt/airflow/logs
+  networks:
+    - data_network
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+  depends_on: &airflow-depends
+    postgres-airflow:
+      condition: service_healthy
+    airflow-init:
+      condition: service_completed_successfully
+
+services:
+  postgres-airflow:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_AIRFLOW_USER:?Definir POSTGRES_AIRFLOW_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_AIRFLOW_PASSWORD:?Definir POSTGRES_AIRFLOW_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_AIRFLOW_DB:-airflow}
+    volumes:
+      - postgres-airflow-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - data_network
+
+  airflow-init:
+    <<: *airflow-common
+    command: version
+    restart: "no"
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_UI_USERNAME:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_UI_PASSWORD:?Definir AIRFLOW_UI_PASSWORD}
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8085}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 15
+      start_period: 40s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-depends
+      airflow-apiserver:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 15s
+      retries: 10
+      start_period: 40s
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type DagProcessorJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 15s
+      retries: 10
+      start_period: 40s
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type TriggererJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 15s
+      retries: 10
+      start_period: 40s
+
+volumes:
+  postgres-airflow-data:
+  airflow-logs:
+
+networks:
+  data_network:
+    driver: bridge

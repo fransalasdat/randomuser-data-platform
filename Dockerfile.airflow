@@ -1,0 +1,9 @@
+ARG AIRFLOW_BASE_IMAGE=apache/airflow:3.4.1-python3.12
+FROM ${AIRFLOW_BASE_IMAGE}
+
+USER airflow
+COPY requirements-airflow.txt /tmp/requirements-airflow.txt
+# Conservar la version de Airflow y sus constraints oficiales de Python 3.12.
+RUN pip install --no-cache-dir "apache-airflow==${AIRFLOW_VERSION}" \
+    --constraint "${HOME}/constraints.txt" \
+    --requirement /tmp/requirements-airflow.txt

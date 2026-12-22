@@ -6,7 +6,10 @@ import json
 import logging
 import math
 import os
+import signal
 import sys
+from threading import Event
+import time
 from uuid import uuid4
 
 from confluent_kafka import KafkaException, Producer
@@ -105,15 +108,44 @@ def publish_users(payload: dict, *, batch_id: str | None = None) -> dict:
     return {"batch_id": batch_id, "topic": topic, "delivered": len(delivered), "positions": delivered}
 
 
+def run_producer(*, quantity: int = 10, interval: float = 0, max_batches: int | None = None, stop_event: Event | None = None) -> dict:
+    """Consultar una vez o repetir sin solapar lotes; esperar sin bloquear el cierre."""
+    if not math.isfinite(interval) or interval < 0:
+        raise ValueError("--interval debe ser finito y no negativo.")
+    if max_batches is not None and max_batches < 1:
+        raise ValueError("--max-batches debe ser mayor que cero.")
+    if interval == 0 and max_batches not in (None, 1):
+        raise ValueError("Usar --interval para publicar mas de un lote.")
+    stop_event = stop_event if stop_event is not None else Event()
+    summary = {"batches": 0, "delivered": 0}
+    while not stop_event.is_set():
+        started_at = time.monotonic()
+        payload = extract_users(quantity)
+        result = publish_users(payload)
+        summary["batches"] += 1
+        summary["delivered"] += result["delivered"]
+        LOGGER.info("Lote completado: %s", json.dumps(result, ensure_ascii=False))
+        if interval == 0 or (max_batches is not None and summary["batches"] >= max_batches):
+            break
+        # Cadencia entre inicios. Si un lote tarda mas, no se ejecutan lotes en paralelo.
+        stop_event.wait(max(0, interval - (time.monotonic() - started_at)))
+    return summary
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quantity", type=int, help="Usuarios a consultar; por defecto RANDOMUSER_QUANTITY o 10.")
+    parser.add_argument("--interval", type=float, default=0, help="Segundos entre inicios de lote; 0 ejecuta una sola consulta.")
+    parser.add_argument("--max-batches", type=int, help="Limitar la cantidad de lotes en modo periodico.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s - %(message)s")
+    stop_event = Event()
+    # Docker envia SIGTERM; terminar el lote actual y no iniciar otro.
+    for stop_signal in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(stop_signal, lambda *_: stop_event.set())
     try:
         quantity = args.quantity if args.quantity is not None else int(os.getenv("RANDOMUSER_QUANTITY", "10"))
-        payload = extract_users(quantity)
-        summary = publish_users(payload)
+        summary = run_producer(quantity=quantity, interval=args.interval, max_batches=args.max_batches, stop_event=stop_event)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     except (requests.RequestException, KafkaException, ValueError, RuntimeError, BufferError, OSError) as error:

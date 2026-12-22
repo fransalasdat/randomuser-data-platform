@@ -1,6 +1,93 @@
 name: ${COMPOSE_PROJECT_NAME:-randomuser-data-platform}
 
 services:
+  pgadmin:
+    image: ${PGADMIN_IMAGE:-dpage/pgadmin4:9.20}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PGADMIN_PORT:-5051}:80"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:?Definir PGADMIN_DEFAULT_EMAIL en .env}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:?Definir PGADMIN_DEFAULT_PASSWORD en .env}
+      PGADMIN_DISABLE_POSTFIX: "true"
+      PGADMIN_CONFIG_MAIL_SERVER: "None"
+    volumes:
+      - pgadmin-data:/var/lib/pgadmin
+      - ./pgadmin/servers.json:/pgadmin4/servers.json:ro
+    depends_on:
+      postgres-data:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/venv/bin/python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1/misc/ping', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 40s
+    networks:
+      - data_network
+
+  # Datos analiticos del proyecto; volumen separado de los metadatos de Airflow.
+  postgres-data:
+    image: ${POSTGRES_DATA_IMAGE:-postgres:16}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${POSTGRES_DATA_HOST_PORT:-5433}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_DATA_USER:?Definir POSTGRES_DATA_USER en .env}
+      POSTGRES_PASSWORD: ${POSTGRES_DATA_PASSWORD:?Definir POSTGRES_DATA_PASSWORD en .env}
+      POSTGRES_DB: ${POSTGRES_DATA_DB:-randomuser_analytics}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - data_network
+
+  rustfs-init:
+    image: alpine:3.22
+    user: "0:0"
+    command: ["sh", "-ec", "chown 10001:10001 /data /logs"]
+    volumes:
+      - rustfs-data:/data
+      - rustfs-logs:/logs
+    networks:
+      - data_network
+    restart: "no"
+
+  rustfs:
+    image: ${RUSTFS_IMAGE:-rustfs/rustfs:1.0.7}
+    command: ["/data"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${RUSTFS_API_PORT:-9010}:9000"
+      - "127.0.0.1:${RUSTFS_CONSOLE_PORT:-9011}:9001"
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?Definir RUSTFS_ACCESS_KEY en .env}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?Definir RUSTFS_SECRET_KEY en .env}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_OBS_LOGGER_LEVEL: "info"
+      RUSTFS_OBS_LOG_DIRECTORY: "/logs"
+    volumes:
+      - rustfs-data:/data
+      - rustfs-logs:/logs
+    depends_on:
+      rustfs-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:9000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - data_network
+
   mongodb:
     image: ${MONGO_IMAGE:-mongo:8.0.30-noble}
     restart: unless-stopped
@@ -51,6 +138,10 @@ services:
       - data_network
 
 volumes:
+  pgadmin-data:
+  postgres-data:
+  rustfs-data:
+  rustfs-logs:
   mongodb-data:
   mongodb-config:
 

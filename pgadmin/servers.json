@@ -1,0 +1,13 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "Random User - PostgreSQL de datos",
+      "Group": "Random User",
+      "Host": "postgres-data",
+      "Port": 5432,
+      "MaintenanceDB": "randomuser_analytics",
+      "Username": "randomuser_admin",
+      "SSLMode": "prefer"
+    }
+  }
+}

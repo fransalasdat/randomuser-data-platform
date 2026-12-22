@@ -1,6 +1,61 @@
 name: ${COMPOSE_PROJECT_NAME:-randomuser-data-platform}
 
+# Usar junto a docker-compose.storage.yml: mongo-consumer depende de mongodb.
+x-python-app: &python-app
+  image: ${APP_IMAGE:-randomuser-data-platform/app:0.1.0}
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim-bookworm}
+      UV_IMAGE: ${UV_IMAGE:-ghcr.io/astral-sh/uv:0.13.8}
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 75s
+  networks:
+    - data_network
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 services:
+  api-producer:
+    <<: *python-app
+    command: ["python", "-m", "randomuser_data_platform.producer", "--interval", "${RANDOMUSER_INTERVAL_SECONDS:-30}"]
+    environment:
+      RANDOMUSER_API_URL: ${RANDOMUSER_API_URL:-https://randomuser.me/api/1.4/}
+      RANDOMUSER_QUANTITY: ${RANDOMUSER_QUANTITY:-10}
+      RANDOMUSER_TIMEOUT_SECONDS: ${RANDOMUSER_TIMEOUT_SECONDS:-30}
+      # Direccion interna: no usar el localhost de Windows dentro de Docker.
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-randomusers}
+      KAFKA_DELIVERY_TIMEOUT_SECONDS: ${KAFKA_DELIVERY_TIMEOUT_SECONDS:-30}
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  mongo-consumer:
+    <<: *python-app
+    command: ["python", "-m", "randomuser_data_platform.consumer", "--idle-timeout", "0"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-randomusers}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-randomuser-mongo-v1}
+      MONGO_HOST: "mongodb"
+      MONGO_PORT: "27017"
+      MONGO_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:?Definir MONGO_ROOT_USERNAME en .env}
+      MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Definir MONGO_ROOT_PASSWORD en .env}
+      MONGO_DB: ${MONGO_DB:-randomuser}
+      MONGO_COLLECTION: ${MONGO_COLLECTION:-raw_users}
+      SCHEMA_AUDIT_WINDOW_MINUTES: ${SCHEMA_AUDIT_WINDOW_MINUTES:-10}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+
   kafka:
     image: ${KAFKA_IMAGE:-apache/kafka:4.1.2}
     restart: unless-stopped
